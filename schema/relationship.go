@@ -80,7 +80,7 @@ func (schema *Schema) parseRelation(field *Field) *Relationship {
 		return nil
 	}
 
-	if hasPolymorphicRelation(field.TagSettings) {
+	if hasPolymorphicRelation(field.TagSettings) && field.TagSettings["MANY2MANY"] == "" {
 		schema.buildPolymorphicRelation(relation, field)
 	} else if many2many := field.TagSettings["MANY2MANY"]; many2many != "" {
 		schema.buildMany2ManyRelation(relation, field, many2many)
@@ -192,6 +192,30 @@ func (schema *Schema) setRelation(relation *Relationship) {
 //	  OwnerID   int
 //	  OwnerType string
 //	}
+//
+// polymorphicNames resolves the polymorphic type/id column names and the
+// discriminator value from a field's POLYMORPHIC* tag settings. typeName/typeId
+// default to <polymorphic>Type / <polymorphic>ID; value defaults to defaultValue
+// (the owner's table name). Shared by buildPolymorphicRelation (has-one/has-many)
+// and buildMany2ManyRelation (polymorphic many2many) so the tag contract lives in
+// one place.
+func polymorphicNames(field *Field, defaultValue string) (typeName, typeId, value string) {
+	polymorphic := field.TagSettings["POLYMORPHIC"]
+	typeName = polymorphic + "Type"
+	typeId = polymorphic + "ID"
+	value = defaultValue
+	if v, ok := field.TagSettings["POLYMORPHICTYPE"]; ok {
+		typeName = strings.TrimSpace(v)
+	}
+	if v, ok := field.TagSettings["POLYMORPHICID"]; ok {
+		typeId = strings.TrimSpace(v)
+	}
+	if v, ok := field.TagSettings["POLYMORPHICVALUE"]; ok {
+		value = strings.TrimSpace(v)
+	}
+	return
+}
+
 func (schema *Schema) buildPolymorphicRelation(relation *Relationship, field *Field) {
 	polymorphic := field.TagSettings["POLYMORPHIC"]
 
@@ -199,25 +223,10 @@ func (schema *Schema) buildPolymorphicRelation(relation *Relationship, field *Fi
 		Value: schema.Table,
 	}
 
-	var (
-		typeName = polymorphic + "Type"
-		typeId   = polymorphic + "ID"
-	)
-
-	if value, ok := field.TagSettings["POLYMORPHICTYPE"]; ok {
-		typeName = strings.TrimSpace(value)
-	}
-
-	if value, ok := field.TagSettings["POLYMORPHICID"]; ok {
-		typeId = strings.TrimSpace(value)
-	}
-
+	typeName, typeId, value := polymorphicNames(field, schema.Table)
 	relation.Polymorphic.PolymorphicType = relation.FieldSchema.FieldsByName[typeName]
 	relation.Polymorphic.PolymorphicID = relation.FieldSchema.FieldsByName[typeId]
-
-	if value, ok := field.TagSettings["POLYMORPHICVALUE"]; ok {
-		relation.Polymorphic.Value = strings.TrimSpace(value)
-	}
+	relation.Polymorphic.Value = value
 
 	if relation.Polymorphic.PolymorphicType == nil {
 		schema.err = fmt.Errorf("invalid polymorphic type %v for %v on field %s, missing field %s",
@@ -308,21 +317,28 @@ func (schema *Schema) buildMany2ManyRelation(relation *Relationship, field *Fiel
 		}
 	}
 
-	for idx, ownField := range ownForeignFields {
-		joinFieldName := cases.Title(language.Und, cases.NoLower).String(schema.Name) + ownField.Name
-		if len(joinForeignKeys) > idx {
-			joinFieldName = cases.Title(language.Und, cases.NoLower).String(joinForeignKeys[idx])
-		}
+	// polymorphic many2many: Post/Video share one join table (taggables) keyed by
+	// <Polymorphic>Type + <Polymorphic>ID instead of a per-owner <Schema><PK> column.
+	polymorphic := field.TagSettings["POLYMORPHIC"]
+	polymorphicType, polymorphicID, polymorphicValue := polymorphicNames(field, schema.Table)
 
-		ownFieldsMap[joinFieldName] = ownField
-		fieldsMap[joinFieldName] = ownField
-		joinTableFields = append(joinTableFields, reflect.StructField{
-			Name:    joinFieldName,
-			PkgPath: ownField.StructField.PkgPath,
-			Type:    ownField.StructField.Type,
-			Tag: removeSettingFromTag(appendSettingFromTag(ownField.StructField.Tag, "primaryKey"),
-				"column", "autoincrement", "index", "unique", "uniqueindex"),
-		})
+	if polymorphic == "" {
+		for idx, ownField := range ownForeignFields {
+			joinFieldName := cases.Title(language.Und, cases.NoLower).String(schema.Name) + ownField.Name
+			if len(joinForeignKeys) > idx {
+				joinFieldName = cases.Title(language.Und, cases.NoLower).String(joinForeignKeys[idx])
+			}
+
+			ownFieldsMap[joinFieldName] = ownField
+			fieldsMap[joinFieldName] = ownField
+			joinTableFields = append(joinTableFields, reflect.StructField{
+				Name:    joinFieldName,
+				PkgPath: ownField.StructField.PkgPath,
+				Type:    ownField.StructField.Type,
+				Tag: removeSettingFromTag(appendSettingFromTag(ownField.StructField.Tag, "primaryKey"),
+					"column", "autoincrement", "index", "unique", "uniqueindex"),
+			})
+		}
 	}
 
 	for idx, relField := range refForeignFields {
@@ -352,6 +368,57 @@ func (schema *Schema) buildMany2ManyRelation(relation *Relationship, field *Fiel
 					"column", "autoincrement", "index", "unique", "uniqueindex"),
 			})
 		}
+	}
+
+	// polymorphic many2many: synthesize <Polymorphic>Type (string PK) and
+	// <Polymorphic>ID (mirrors owner PK type, PK) on the join table. reflect.StructOf
+	// requires exported field names, so Title-case them and add a column:<rawName> tag
+	// when the Title-cased name differs from the raw user value (preserves lowercase
+	// columns like "kind"/"taggable_id").
+	if polymorphic != "" {
+		typeFieldName := cases.Title(language.Und, cases.NoLower).String(polymorphicType)
+		idFieldName := cases.Title(language.Und, cases.NoLower).String(polymorphicID)
+
+		typeTag := reflect.StructTag(`gorm:"primaryKey"`)
+		if typeFieldName != polymorphicType {
+			typeTag = reflect.StructTag(`gorm:"column:` + polymorphicType + `;primaryKey"`)
+		}
+		joinTableFields = append(joinTableFields, reflect.StructField{
+			Name: typeFieldName,
+			Type: reflect.TypeOf(""),
+			Tag:  typeTag,
+		})
+		fieldsMap[typeFieldName] = &Field{Name: typeFieldName, DataType: String, GORMDataType: String}
+
+		if len(ownForeignFields) == 0 {
+			schema.err = fmt.Errorf("invalid polymorphic type %v for %v on field %s, missing primary key to mirror into %s",
+				schema, schema, field.Name, polymorphicID)
+			return
+		}
+		// Mirror the same owner-PK field that buildPolymorphicRelation (has-one/
+		// has-many) uses: PrioritizedPrimaryField when no explicit foreignKey tag
+		// is set, falling back to ownForeignFields[0] (which honors foreignKey tag
+		// overrides and composite-PK owners where PrioritizedPrimaryField is nil).
+		ownField := ownForeignFields[0]
+		if len(relation.foreignKeys) == 0 && schema.PrioritizedPrimaryField != nil {
+			ownField = schema.PrioritizedPrimaryField
+		}
+		idTag := removeSettingFromTag(appendSettingFromTag(ownField.StructField.Tag, "primaryKey"),
+			"column", "autoincrement", "index", "unique", "uniqueindex")
+		if idFieldName != polymorphicID {
+			idTag = appendSettingFromTag(idTag, "column:"+polymorphicID)
+		}
+		joinTableFields = append(joinTableFields, reflect.StructField{
+			Name:    idFieldName,
+			PkgPath: ownField.StructField.PkgPath,
+			Type:    ownField.StructField.Type,
+			Tag:     idTag,
+		})
+		fieldsMap[idFieldName] = ownField
+		ownFieldsMap[idFieldName] = ownField
+
+		polymorphicType = typeFieldName
+		polymorphicID = idFieldName
 	}
 
 	joinTableFields = append(joinTableFields, reflect.StructField{
@@ -412,15 +479,31 @@ func (schema *Schema) buildMany2ManyRelation(relation *Relationship, field *Fiel
 			if of, ok := ownFieldsMap[f.Name]; ok {
 				joinRel := relation.JoinTable.Relationships.Relations[relName]
 				joinRel.Field = relation.Field
-				joinRel.References = append(joinRel.References, &Reference{
-					PrimaryKey: of,
-					ForeignKey: f,
-				})
+				// polymorphic many2many: the <Polymorphic>ID column mirrors the owner
+				// PK but must NOT become a join-table BelongsTo FK back to the owner
+				// (the owner is polymorphic, not a single table). Skip the joinRel
+				// reference append for it; the relation.References entry below is still
+				// added so ToQueryConditions routes owner PK -> join column.
+				if !(polymorphic != "" && f.Name == polymorphicID) {
+					joinRel.References = append(joinRel.References, &Reference{
+						PrimaryKey: of,
+						ForeignKey: f,
+					})
+				}
 
 				relation.References = append(relation.References, &Reference{
 					PrimaryKey:    of,
 					ForeignKey:    f,
 					OwnPrimaryKey: true,
+				})
+			}
+
+			// polymorphic many2many: <Polymorphic>Type column carries the owner's
+			// table name as a discriminator value (no PrimaryKey).
+			if polymorphic != "" && f.Name == polymorphicType {
+				relation.References = append(relation.References, &Reference{
+					PrimaryValue: polymorphicValue,
+					ForeignKey:   f,
 				})
 			}
 
@@ -707,8 +790,27 @@ func (rel *Relationship) ParseConstraint() *Constraint {
 		OnDelete: settings["ONDELETE"],
 	}
 
+	// polymorphic many2many: the join table's <Polymorphic>ID column is shared
+	// across multiple owner tables, so it cannot carry a real FK back to any one
+	// owner. Detect via a PrimaryValue discriminator reference and skip the
+	// OwnPrimaryKey reference's FK so we don't emit a bogus constraint.
+	polymorphicMany2Many := rel.JoinTable != nil
+	if polymorphicMany2Many {
+		hasPrimaryValue := false
+		for _, ref := range rel.References {
+			if ref.PrimaryValue != "" {
+				hasPrimaryValue = true
+				break
+			}
+		}
+		polymorphicMany2Many = hasPrimaryValue
+	}
+
 	for _, ref := range rel.References {
 		if ref.PrimaryKey != nil && (rel.JoinTable == nil || ref.OwnPrimaryKey) {
+			if polymorphicMany2Many && ref.OwnPrimaryKey {
+				continue
+			}
 			constraint.ForeignKeys = append(constraint.ForeignKeys, ref.ForeignKey)
 			constraint.References = append(constraint.References, ref.PrimaryKey)
 
@@ -720,6 +822,13 @@ func (rel *Relationship) ParseConstraint() *Constraint {
 				constraint.ReferenceSchema = ref.PrimaryKey.Schema
 			}
 		}
+	}
+
+	// no real FK to build (e.g. polymorphic many2many only has a discriminator);
+	// returning nil avoids a nil-deref panic in Constraint.Build on
+	// constraint.ReferenceSchema.Table.
+	if len(constraint.ForeignKeys) == 0 {
+		return nil
 	}
 
 	return &constraint
