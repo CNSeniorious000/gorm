@@ -199,6 +199,18 @@ func TestPolymorphicMany2Many(t *testing.T) {
 			t.Errorf("taggables.taggable_id must NOT have a foreign key (it is polymorphic), but got FK to %q", fk.To)
 		}
 	}
+
+	// The non-polymorphic side (poly_tag_id) must still carry a real FK to
+	// poly_tags — confirms ParseConstraint suppresses only the owner FKs.
+	tagFKExists := false
+	for _, fk := range fks {
+		if fk.From == "poly_tag_id" && fk.To == "poly_tags" {
+			tagFKExists = true
+		}
+	}
+	if !tagFKExists {
+		t.Errorf("taggables.poly_tag_id should have a foreign key to poly_tags, got: %v", fks)
+	}
 }
 
 func TestNamedPolymorphicMany2Many(t *testing.T) {

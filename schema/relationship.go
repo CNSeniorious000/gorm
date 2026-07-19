@@ -391,8 +391,8 @@ func (schema *Schema) buildMany2ManyRelation(relation *Relationship, field *Fiel
 		fieldsMap[typeFieldName] = &Field{Name: typeFieldName, DataType: String, GORMDataType: String}
 
 		if len(ownForeignFields) == 0 {
-			schema.err = fmt.Errorf("invalid polymorphic type %v for %v on field %s, missing primary key to mirror into %s",
-				schema, schema, field.Name, polymorphicID)
+			schema.err = fmt.Errorf("invalid polymorphic type %s for %s on field %s, missing primary key to mirror into %s",
+				polymorphic, schema.Table, field.Name, polymorphicID)
 			return
 		}
 		// Mirror the same owner-PK field that buildPolymorphicRelation (has-one/
