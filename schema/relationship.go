@@ -484,7 +484,7 @@ func (schema *Schema) buildMany2ManyRelation(relation *Relationship, field *Fiel
 				// (the owner is polymorphic, not a single table). Skip the joinRel
 				// reference append for it; the relation.References entry below is still
 				// added so ToQueryConditions routes owner PK -> join column.
-				if !(polymorphic != "" && f.Name == polymorphicID) {
+				if polymorphic == "" || f.Name != polymorphicID {
 					joinRel.References = append(joinRel.References, &Reference{
 						PrimaryKey: of,
 						ForeignKey: f,
