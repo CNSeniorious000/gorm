@@ -1093,4 +1093,16 @@ func TestPolymorphicMany2Many(t *testing.T) {
 			{PrimaryKey: "ID", PrimarySchema: "CustomPost", ForeignKey: "Ref_id", ForeignSchema: "taggables", OwnPrimaryKey: true},
 		},
 	})
+
+	// ParseConstraint on a polymorphic many2many owner relation returns nil:
+	// the <Polymorphic>ID column is shared across owner tables, so it cannot
+	// carry a real FK back to any one owner. The target-side FK (tag_id -> tags)
+	// is still built via the join table's own BelongsTo relation, not here.
+	postSchema, err := schema.Parse(&Post{}, &sync.Map{}, schema.NamingStrategy{})
+	if err != nil {
+		t.Fatalf("failed to parse Post schema: %v", err)
+	}
+	if c := postSchema.Relationships.Relations["Tags"].ParseConstraint(); c != nil {
+		t.Errorf("polymorphic many2many ParseConstraint should return nil (no owner FK), got %+v", c)
+	}
 }
