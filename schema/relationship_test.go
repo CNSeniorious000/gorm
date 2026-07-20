@@ -1041,3 +1041,68 @@ func TestDataRace(t *testing.T) {
 		}()
 	}
 }
+
+func TestPolymorphicMany2Many(t *testing.T) {
+	type Tag struct {
+		gorm.Model
+		Name string
+	}
+
+	type Post struct {
+		gorm.Model
+		Tags []Tag `gorm:"many2many:taggables;polymorphic:Taggable"`
+	}
+
+	type Video struct {
+		gorm.Model
+		Tags []Tag `gorm:"many2many:taggables;polymorphic:Taggable;polymorphicValue:video"`
+	}
+
+	// custom polymorphicType/polymorphicId with lowercase columns preserved
+	type CustomPost struct {
+		gorm.Model
+		Tags []Tag `gorm:"many2many:taggables;polymorphic:Taggable;polymorphicType:kind;polymorphicId:ref_id"`
+	}
+
+	checkStructRelation(t, &Post{}, Relation{
+		Name: "Tags", Type: schema.Many2Many, Schema: "Post", FieldSchema: "Tag",
+		JoinTable: JoinTable{Name: "taggables", Table: "taggables"},
+		References: []Reference{
+			{PrimaryKey: "ID", PrimarySchema: "Tag", ForeignKey: "TagID", ForeignSchema: "taggables"},
+			{ForeignKey: "TaggableType", ForeignSchema: "taggables", PrimaryValue: "posts"},
+			{PrimaryKey: "ID", PrimarySchema: "Post", ForeignKey: "TaggableID", ForeignSchema: "taggables", OwnPrimaryKey: true},
+		},
+	})
+
+	checkStructRelation(t, &Video{}, Relation{
+		Name: "Tags", Type: schema.Many2Many, Schema: "Video", FieldSchema: "Tag",
+		JoinTable: JoinTable{Name: "taggables", Table: "taggables"},
+		References: []Reference{
+			{PrimaryKey: "ID", PrimarySchema: "Tag", ForeignKey: "TagID", ForeignSchema: "taggables"},
+			{ForeignKey: "TaggableType", ForeignSchema: "taggables", PrimaryValue: "video"},
+			{PrimaryKey: "ID", PrimarySchema: "Video", ForeignKey: "TaggableID", ForeignSchema: "taggables", OwnPrimaryKey: true},
+		},
+	})
+
+	checkStructRelation(t, &CustomPost{}, Relation{
+		Name: "Tags", Type: schema.Many2Many, Schema: "CustomPost", FieldSchema: "Tag",
+		JoinTable: JoinTable{Name: "taggables", Table: "taggables"},
+		References: []Reference{
+			{PrimaryKey: "ID", PrimarySchema: "Tag", ForeignKey: "TagID", ForeignSchema: "taggables"},
+			{ForeignKey: "Kind", ForeignSchema: "taggables", PrimaryValue: "custom_posts"},
+			{PrimaryKey: "ID", PrimarySchema: "CustomPost", ForeignKey: "Ref_id", ForeignSchema: "taggables", OwnPrimaryKey: true},
+		},
+	})
+
+	// ParseConstraint on a polymorphic many2many owner relation returns nil:
+	// the <Polymorphic>ID column is shared across owner tables, so it cannot
+	// carry a real FK back to any one owner. The target-side FK (tag_id -> tags)
+	// is still built via the join table's own BelongsTo relation, not here.
+	postSchema, err := schema.Parse(&Post{}, &sync.Map{}, schema.NamingStrategy{})
+	if err != nil {
+		t.Fatalf("failed to parse Post schema: %v", err)
+	}
+	if c := postSchema.Relationships.Relations["Tags"].ParseConstraint(); c != nil {
+		t.Errorf("polymorphic many2many ParseConstraint should return nil (no owner FK), got %+v", c)
+	}
+}
